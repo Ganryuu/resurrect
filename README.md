@@ -11,11 +11,12 @@ resurrect restore
 Every terminal tab and zellij session reopens, with each coding agent back on the conversation
 it had open:
 
-| Agent       | Reopened with              |
-|-------------|----------------------------|
-| Claude Code | `claude --resume <id>`     |
-| Codex       | `codex resume <id>`        |
-| OpenCode    | `opencode --session <id>`  |
+| Agent           | Reopened with              |
+|-----------------|----------------------------|
+| Claude Code     | `claude --resume <id>`     |
+| Codex           | `codex resume <id>`        |
+| OpenCode        | `opencode --session <id>`  |
+| Antigravity CLI | `agy --conversation <id>`  |
 
 One Python file, no dependencies.
 
@@ -48,6 +49,8 @@ Every minute it records:
     newest terminal thread in `~/.codex/sessions` written in its folder since it started
   - OpenCode: `--session <id>` on its command line, or else the newest session in
     `~/.local/share/opencode/opencode.db` updated in its folder since it started
+  - Antigravity CLI: the lock file it holds, `~/.gemini/antigravity-cli/presence/<id>.lock`, or
+    else `--conversation <id>` on its command line
 
 Once those terminals are gone (dead battery, reboot, logout), that snapshot moves into the
 history, so the terminals you open afterwards can't overwrite it. `restore` opens one window
@@ -65,7 +68,7 @@ State lives in `~/.local/state/resurrect/`.
 ## Requirements
 
 Linux with systemd, Python 3.8+, gnome-terminal and `ss` (iproute2). Tested with zellij 0.44,
-Claude Code 2.1, Codex 0.163 and OpenCode 1.18; all are optional.
+Claude Code 2.1, Codex 0.163, OpenCode 1.18 and Antigravity CLI 1.5; all are optional.
 
 ## Limits
 
@@ -78,7 +81,8 @@ Claude Code 2.1, Codex 0.163 and OpenCode 1.18; all are optional.
   so it's inferred from what was written in that folder since it started. Two of them open in
   the same folder can swap conversations, and one that resumed a conversation and hasn't
   written to it since comes back fresh.
-- The session files of all three agents are internals and may change between versions.
+- Antigravity means its terminal agent, `agy`: windows of the Antigravity IDE aren't reopened.
+- The session files of all four agents are internals and may change between versions.
 
 ## License
 
