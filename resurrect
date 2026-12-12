@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Save and reopen your terminals: gnome-terminal tabs, zellij sessions (with their layout)
-and the coding agents running in them (Claude Code, Codex, OpenCode), each resumed on the
-conversation it had open.
+and the coding agents running in them (Claude Code, Codex, OpenCode, Antigravity), each resumed
+on the conversation it had open.
 
 Usage:
   resurrect restore [N] [--dry-run]   reopen what a snapshot holds and isn't running now
@@ -42,20 +42,25 @@ CODEX_HOME = Path(os.environ.get("CODEX_HOME") or HOME / ".codex")
 CODEX_SESSIONS = CODEX_HOME / "sessions"  # YYYY/MM/DD/rollout-<time>-<thread id>.jsonl
 CODEX_NAMES = CODEX_HOME / "session_index.jsonl"  # thread names
 OPENCODE_DB = DATA / "opencode/opencode.db"
+ANTIGRAVITY = HOME / ".gemini"  # antigravity-cli/ is agy's, antigravity/ the IDE's: agy opens its conversations too
+AGY_NAMES = ANTIGRAVITY / "antigravity-cli/conversation_summaries.db"  # conversation titles
 UNITS = HOME / ".config/systemd/user"
 UNIT = "resurrect-save"
 SHELL = pwd.getpwuid(os.getuid()).pw_shell or "/bin/bash"
 MARK = "__resurrect__"  # placeholder line in a saved layout: "<MARK> <agent> <session id or ->"
 OLD_MARK = "__resurrect_claude__"  # the same, in snapshots from before Codex and OpenCode
 
-AGENTS = ("claude", "codex", "opencode")
+AGENTS = ("claude", "codex", "opencode", "agy")  # agy is the Antigravity CLI
 WRAPPERS = {"node", "bun", "deno"}  # what an agent installed from npm runs under
-BATCH = {  # subcommands that aren't the interactive TUI
+BATCH = {  # subcommands and options that aren't the interactive TUI
     "codex": {"exec", "e", "app-server", "mcp", "mcp-server", "login", "logout", "apply", "a",
               "completion", "sandbox", "debug", "cloud", "proto", "features", "review", "help"},
     "opencode": {"run", "serve", "web", "acp", "mcp", "attach", "auth", "models", "session",
                  "export", "import", "upgrade", "uninstall", "github", "pr", "stats", "agent",
                  "debug", "generate", "completion", "help"},
+    "agy": {"-p", "--print", "--prompt", "acp", "agent", "agents", "agentapi", "changelog",
+            "conversations", "help", "install", "login", "logout", "mcp", "mic-serve", "models",
+            "plugin", "plugins", "remote-control", "update", "usage"},
 }
 CODEX_TERMINAL = {"codex-tui", "codex_cli_rs"}  # originators of threads started in a terminal
 
@@ -69,6 +74,7 @@ AFTER_TABS = re.compile(r"^    (new_tab_template|swap_tiled_layout|swap_floating
 PLACEHOLDER = re.compile(rf"^(\s*)(?:{MARK} (\S+)|{OLD_MARK}) (\S+)$", re.M)
 UUID = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
 ROLLOUT = re.compile(rf"/rollout-[^/]*-({UUID.pattern})\.jsonl$")
+PRESENCE = re.compile(rf"/presence/({UUID.pattern})\.lock$")
 
 
 # ---------------------------------------------------------------- reading the live state
@@ -153,7 +159,8 @@ def agent_processes(procs, agent):
     found = []
     for pid, proc in procs.items():
         name, args = agent_of(proc.argv)
-        if name != agent or not proc.tty or BATCH[agent] & set(args):
+        words = {arg.split("=")[0] if arg.startswith("--") else arg for arg in args}  # --print=hi is --print
+        if name != agent or not proc.tty or BATCH[agent] & words:
             continue
         parent = procs.get(proc.ppid)
         if parent and agent_of(parent.argv)[0] == agent:
@@ -257,12 +264,12 @@ def codex_sessions(procs):
     return found
 
 
-def opencode_query(sql, params=()):
-    """Rows from OpenCode's session database, or [] when it can't be read."""
-    if not OPENCODE_DB.exists():
+def query(path, sql, params=()):
+    """Rows from an agent's SQLite database, or [] when it can't be read."""
+    if not path.exists():
         return []
     try:
-        db = sqlite3.connect(f"{OPENCODE_DB.as_uri()}?mode=ro", uri=True, timeout=2)
+        db = sqlite3.connect(f"{path.as_uri()}?mode=ro", uri=True, timeout=2)
         try:
             return db.execute(sql, params).fetchall()
         finally:
@@ -285,12 +292,12 @@ def opencode_sessions(procs):
                       "cwd": os.path.realpath(os.path.join(cwd, project)), "start": start}
     if found:
         since = min(e["start"] for e in found.values()) - 5
-        rows = opencode_query(
-            "SELECT time_updated / 1000.0, id, directory, title FROM session WHERE parent_id IS NULL"
+        rows = query(
+            OPENCODE_DB, "SELECT time_updated / 1000.0, id, directory, title FROM session WHERE parent_id IS NULL"
             " AND time_archived IS NULL AND time_updated >= ? ORDER BY time_updated DESC", (int(since * 1000),))
         match_sessions(found, [(t, i, os.path.realpath(d), opencode_title(n)) for t, i, d, n in rows])
-        titles = dict(opencode_query(
-            f"SELECT id, title FROM session WHERE id IN ({','.join('?' * len(found))})",
+        titles = dict(query(
+            OPENCODE_DB, f"SELECT id, title FROM session WHERE id IN ({','.join('?' * len(found))})",
             [e["session_id"] for e in found.values()]))
         for entry in found.values():
             del entry["start"]
@@ -298,10 +305,32 @@ def opencode_sessions(procs):
     return found
 
 
+def agy_sessions(procs):
+    """{pid: conversation} for the Antigravity CLIs running now.
+
+    Each holds a lock file named after the conversation it shows, also once /resume or /clear
+    has moved it to another one. A second agy on the same conversation holds no lock, and only
+    has the conversation on its command line."""
+    found = {}
+    for pid, args, cwd, _start in agent_processes(procs, "agy"):
+        resumed = option(args, "--conversation", "--resume", "-r") or ""
+        session_id = next((m[1] for f in open_files([pid]) if (m := PRESENCE.search(f))),
+                          resumed if UUID.fullmatch(resumed) else "")
+        found[pid] = {"agent": "agy", "session_id": session_id, "name": "", "cwd": cwd}
+    if found:
+        rows = query(
+            AGY_NAMES, "SELECT conversation_id, title, preview FROM conversation_summaries"
+            f" WHERE conversation_id IN ({','.join('?' * len(found))})", [e["session_id"] for e in found.values()])
+        titles = {session_id: title or preview for session_id, title, preview in rows}
+        for entry in found.values():
+            entry["name"] = titles.get(entry["session_id"], "")
+    return found
+
+
 def agent_sessions(procs):
     """{pid: {agent, session_id, name, cwd}} for every coding agent running in a terminal now.
     session_id is "" for an agent that hasn't started a conversation."""
-    return {**claude_sessions(procs), **codex_sessions(procs), **opencode_sessions(procs)}
+    return {**claude_sessions(procs), **codex_sessions(procs), **opencode_sessions(procs), **agy_sessions(procs)}
 
 
 def zellij(*args, session=None):
@@ -545,8 +574,10 @@ def resume_command(agent, session_id):
         command = f"claude --resume {quoted}"
     elif agent == "codex" and session_id and any(CODEX_SESSIONS.glob(f"*/*/*/rollout-*-{session_id}.jsonl")):
         command = f"codex resume {quoted}"
-    elif agent == "opencode" and session_id and opencode_query("SELECT 1 FROM session WHERE id = ?", (session_id,)):
+    elif agent == "opencode" and session_id and query(OPENCODE_DB, "SELECT 1 FROM session WHERE id = ?", (session_id,)):
         command = f"opencode --session {quoted}"
+    elif agent == "agy" and session_id and any(ANTIGRAVITY.glob(f"*/conversations/{session_id}.*")):
+        command = f"agy --conversation {quoted}"
     else:
         command = agent
     return f"{command}; exec {shlex.quote(SHELL)}"
