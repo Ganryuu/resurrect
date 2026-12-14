@@ -1,0 +1,36 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "term-resurrect"
+version = "0.1.0"
+description = "Save and reopen your terminals: tabs, zellij sessions and the coding agents running in them"
+readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
+requires-python = ">=3.8"
+authors = [{ name = "ganryuu" }]
+keywords = ["terminal", "zellij", "session", "restore", "claude-code", "codex", "opencode", "antigravity"]
+classifiers = [
+    "Environment :: Console",
+    "Operating System :: POSIX :: Linux",
+    "Programming Language :: Python :: 3",
+    "Topic :: Terminals :: Terminal Emulators/X Terminals",
+    "Topic :: Utilities",
+]
+
+[project.urls]
+Homepage = "https://github.com/Ganryuu/resurrect"
+Issues = "https://github.com/Ganryuu/resurrect/issues"
+
+# The package is the one script, installed as it is: `resurrect` stays a single file that also
+# works when copied anywhere on PATH.
+[tool.hatch.build.targets.wheel]
+bypass-selection = true
+
+[tool.hatch.build.targets.wheel.shared-scripts]
+"resurrect" = "resurrect"
+
+[tool.hatch.build.targets.sdist]
+only-include = ["resurrect", "README.md", "LICENSE", "pyproject.toml"]
