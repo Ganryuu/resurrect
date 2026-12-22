@@ -16,6 +16,11 @@ newest one not restored yet, or of snapshot N as numbered by show; zellij sessio
 to be restored it only reopens agent conversations and zellij sessions that were closed.
 Tabs reopen in the terminal they were in: in one new window where it can open tabs from the
 command line (gnome-terminal), else in a window each.
+
+An agent that was cut off in the middle of its turn is resumed with "continue", so it goes on
+with its work. What holds nothing is left out of a snapshot and isn't reopened: a shell at its
+prompt, an agent nothing was said to, a zellij session of only those. After every hour with
+something open, the history also gets a copy of the live snapshot.
 """
 import json
 import os
@@ -35,8 +40,10 @@ HOME = Path.home()
 DATA = Path(os.environ.get("XDG_DATA_HOME") or HOME / ".local/share")
 STATE = Path(os.environ.get("XDG_STATE_HOME") or HOME / ".local/state") / "resurrect"
 CURRENT = STATE / "current.json"
-HISTORY = STATE / "history"  # <saved at>.json: the last snapshot of each time the terminals went down
-KEEP = 20  # snapshots in the history
+HISTORY = STATE / "history"  # <saved at>.json: the last snapshot of each time the terminals went down, and hourly ones
+KEEP = 20  # snapshots in the history from the terminals going down
+KEEP_HOURLY = 10  # and copies of the live one, made after every HOUR with something open
+HOUR = 3600
 LAYOUTS = STATE / "layouts"
 CLAUDE_SESSIONS = HOME / ".claude/sessions"  # <pid>.json for every running Claude Code
 CLAUDE_PROJECTS = HOME / ".claude/projects"  # <project>/<session id>.jsonl transcripts
@@ -65,6 +72,21 @@ BATCH = {  # subcommands and options that aren't the interactive TUI
             "plugin", "plugins", "remote-control", "update", "usage"},
 }
 CODEX_TERMINAL = {"codex-tui", "codex_cli_rs"}  # originators of threads started in a terminal
+RESUME = {  # how each agent reopens a conversation, and how it takes a first prompt with it
+    "claude": ("claude --resume {}", " {}"),
+    "codex": ("codex resume {}", " {}"),
+    "opencode": ("opencode --session {}", " --prompt={}"),
+    "agy": ("agy --conversation {}", " --prompt-interactive {}"),
+}
+PROMPT = "continue"  # what an agent cut off in the middle of its turn is resumed with
+RECENT = 300  # seconds since an agent other than Claude Code wrote to its turn: still at work
+
+# What a conversation's records say of the turn it stops in. Claude Code writes STOPPED when the
+# user interrupts a turn or turns a tool down: nothing to go on with.
+STOPPED = ("[Request interrupted by user", "The user doesn't want to proceed", "The user doesn't want to take this action")
+CODEX_TURN = {"task_started": "unfinished", "turn_started": "unfinished",
+              "task_complete": "done", "turn_complete": "done", "turn_aborted": "done"}
+AGY_RUNNING = "CASCADE_RUN_STATUS_RUNNING"
 
 # Terminals. holder: the process whose children are the tabs' shells. window, tab: what opens one
 # in a folder; without `tab`, each tab gets a window. run: what goes before a command to run.
@@ -89,6 +111,7 @@ Proc = namedtuple("Proc", "ppid tty tpgid start argv")
 PANE_COMMAND = re.compile(r'^(\s*)pane command="([^"]*)"(.*?)(\s*\{)?$')
 QUOTED = re.compile(r'"((?:[^"\\]|\\.)*)"')
 CWD_ATTR = re.compile(r'\bcwd="([^"]*)"')
+PANE_RUNS = re.compile(r'^\s*pane\b.*\b(?:command|edit)="')
 TOP_LEVEL_TAB = re.compile(r"^    tab\b")
 AFTER_TABS = re.compile(r"^    (new_tab_template|swap_tiled_layout|swap_floating_layout)\b")
 PLACEHOLDER = re.compile(rf"^(\s*)(?:{MARK} (\S+)|{OLD_MARK}) (\S+)$", re.M)
@@ -223,6 +246,7 @@ def claude_sessions(procs):
             "session_id": info["sessionId"],
             "name": info.get("name") or "",
             "cwd": info.get("cwd") or proc_cwd(info["pid"]) or str(HOME),
+            **({"busy": True} if info.get("status") == "busy" else {}),  # in the middle of its turn
         }
     return found
 
@@ -347,10 +371,111 @@ def agy_sessions(procs):
     return found
 
 
+def last_turn(path, tell):
+    """Where a JSON-lines conversation log stands: what `tell` makes of its newest entry that
+    says so, "done" or "unfinished". When none does: "done" if `tell` found that something was
+    "said" in it, and None for a log in which nothing was said yet."""
+    said = False
+    try:
+        size = path.stat().st_size
+        for span in (1 << 18, 1 << 22, 1 << 25):  # read further back while the end doesn't tell
+            with path.open("rb") as log:
+                log.seek(max(0, size - span))
+                lines = log.read().split(b"\n")
+            for line in reversed(lines[1:] if span < size else lines):  # the first one is cut
+                try:
+                    entry = json.loads(line)
+                except ValueError:
+                    continue
+                state = tell(entry) if isinstance(entry, dict) else None
+                if state in ("done", "unfinished"):
+                    return state
+                said = said or bool(state)
+            if span >= size:
+                return "done" if said else None
+    except OSError:
+        return None
+    return "done"  # too long a log to find out
+
+
+def claude_turn(entry):
+    """What an entry of a Claude Code transcript tells about the turn it is in, if anything."""
+    kind = entry.get("type")
+    message = entry.get("message") if isinstance(entry.get("message"), dict) else {}
+    content = message.get("content")
+    blocks = [block for block in content if isinstance(block, dict)] if isinstance(content, list) else []
+    if entry.get("isSidechain") or entry.get("isMeta"):
+        return None  # a subagent's, or put there by Claude Code itself
+    if kind == "system":
+        return "done" if entry.get("subtype") == "turn_duration" else None
+    if kind == "assistant":
+        calls = message.get("stop_reason") == "tool_use" or any(b.get("type") == "tool_use" for b in blocks)
+        return "unfinished" if calls else "done"
+    if kind != "user" or not content:
+        return None
+    if entry.get("isCompactSummary") or any(mark in json.dumps(content) for mark in STOPPED):
+        return "done"
+    if any(b.get("type") == "tool_result" for b in blocks):
+        return "unfinished"  # a tool's result the agent hasn't answered
+    text = content if isinstance(content, str) else next((b.get("text") or "" for b in blocks if b.get("type") == "text"), "")
+    return None if text.lstrip().startswith("<") else "unfinished"  # <...>: a /command and its output
+
+
+def codex_turn(entry):
+    """What an entry of a Codex rollout tells: how a turn started or ended, or only that
+    something was said, which is all that rollouts from before Codex recorded turns can tell."""
+    payload = entry.get("payload")
+    if entry.get("type") == "event_msg" and isinstance(payload, dict):
+        return CODEX_TURN.get(payload.get("type"))
+    return "said" if entry.get("type") in ("response_item", "message", "function_call", "reasoning") else None
+
+
+def conversation(agent, session_id):
+    """(state, written) of a conversation. state: None when nothing was said in it or it is gone,
+    "unfinished" when it stops in the middle of the agent's turn, else "done". written: when it
+    was last written to, in seconds since the epoch."""
+    if not session_id:
+        return None, 0
+    try:
+        if agent == "opencode":
+            rows = query(
+                OPENCODE_DB, "SELECT data, (SELECT MAX(time_updated) FROM part WHERE session_id = message.session_id)"
+                " FROM message WHERE session_id = ? ORDER BY time_created DESC, id DESC LIMIT 1", (session_id,))
+            if not rows:
+                return None, 0
+            last = json.loads(rows[0][0])
+            ended = (last.get("time") or {}).get("completed") and last.get("finish") != "tool-calls"  # else: more steps
+            open_turn = last.get("role") == "assistant" and not ended and not last.get("error")
+            return "unfinished" if open_turn else "done", (rows[0][1] or 0) / 1000
+        if agent == "agy":
+            path = next(ANTIGRAVITY.glob(f"*/conversations/{session_id}.*"), None)
+            rows = query(AGY_NAMES, "SELECT step_count, status FROM conversation_summaries WHERE conversation_id = ?", (session_id,))
+            if not path or (rows and not rows[0][0]):
+                return None, 0
+            return "unfinished" if rows and rows[0][1] == AGY_RUNNING else "done", path.stat().st_mtime
+        if agent == "claude":
+            logs, tell = CLAUDE_PROJECTS.glob(f"*/{session_id}.jsonl"), claude_turn
+        else:
+            logs, tell = CODEX_SESSIONS.glob(f"*/*/*/rollout-*-{session_id}.jsonl"), codex_turn
+        written, path = max(((log.stat().st_mtime, log) for log in logs), default=(0, None))  # the newest, if several
+        return (last_turn(path, tell), written) if path else (None, 0)
+    except (OSError, ValueError, AttributeError):
+        return None, 0
+
+
 def agent_sessions(procs):
-    """{pid: {agent, session_id, name, cwd}} for every coding agent running in a terminal now.
-    session_id is "" for an agent that hasn't started a conversation."""
-    return {**claude_sessions(procs), **codex_sessions(procs), **opencode_sessions(procs), **agy_sessions(procs)}
+    """{pid: {agent, session_id, name, cwd}} for every coding agent running in a terminal now,
+    with busy=True for one in the middle of its turn. session_id is "" for an agent nothing
+    was said to yet."""
+    found = {**claude_sessions(procs), **codex_sessions(procs), **opencode_sessions(procs), **agy_sessions(procs)}
+    for entry in found.values():
+        state, written = conversation(entry["agent"], entry["session_id"])
+        if not state:
+            entry.update(session_id="", name="")
+            entry.pop("busy", None)
+        elif entry["agent"] != "claude" and state == "unfinished" and time.time() - written < RECENT:
+            entry["busy"] = True  # Claude Code says so itself; the others wrote to an open turn just now
+    return found
 
 
 def zellij(*args, session=None):
@@ -404,7 +529,8 @@ def pane_agent(command, block_first_line):
 
 
 def mark_agent_panes(layout, panes):
-    """Swap each agent pane in a dumped zellij layout for a placeholder naming its conversation.
+    """Swap each agent pane in a dumped zellij layout for a placeholder naming its conversation,
+    or for a plain pane when nothing was said to the agent yet.
 
     panes: [{pid, agent, session_id, tab, cwd, x, y, floating}]. A pane is matched on its tab,
     working directory and agent; several of those are taken in screen order.
@@ -437,17 +563,32 @@ def mark_agent_panes(layout, panes):
                 pane = queue.pop(0)
                 placed.add(pane["pid"])
                 skip_to = indent + "}" if block else None
-                out += [f'{indent}pane command="{SHELL}"{attrs} {{',
-                        f"{indent}    {MARK} {agent} {pane['session_id'] or '-'}", f"{indent}}}"]
+                if pane["session_id"]:
+                    out += [f'{indent}pane command="{SHELL}"{attrs} {{',
+                            f"{indent}    {MARK} {agent} {pane['session_id']}", f"{indent}}}"]
+                else:
+                    out.append(f"{indent}pane{attrs}")
                 continue
         out.append(line)
     return "\n".join(out) + "\n", placed
+
+
+def occupied(layout):
+    """How many panes in the tabs of a zellij layout run something: a command, or an agent
+    behind its placeholder. The other panes are shells at their prompt."""
+    count = 0
+    for line in layout.splitlines():
+        if AFTER_TABS.match(line):
+            break
+        count += bool(PANE_RUNS.match(line))
+    return count
 
 
 def snapshot():
     procs = processes()
     agents = agent_sessions(procs)
     alive = [name for name, up in zellij_sessions().items() if up]
+    empty = 0  # what is open and left out, as nothing is in it
 
     # zellij sessions: the layout as zellij dumps it, with each agent pane tied to its conversation
     in_zellij = {}
@@ -470,8 +611,11 @@ def snapshot():
             for pane_id, pid in in_zellij.get(name, []) if (g := geometry.get(pane_id))
         ]
         layout, found = mark_agent_panes(dumped.stdout, panes)
-        layouts[name] = {"layout": layout, "agents": [agents[pid] for pid in found]}
         placed |= found
+        if occupied(layout):
+            layouts[name] = {"layout": layout, "agents": [agents[pid] for pid in found if agents[pid]["session_id"]]}
+        else:
+            empty += 1  # nothing but shells at their prompt
 
     # Terminal tabs, oldest first: each one's shell is a child of its terminal, on a tty of its own.
     terminals = {pid: HOLDERS[name] for pid, p in procs.items() if (name := Path(p.argv[0]).name if p.argv else "") in HOLDERS}
@@ -491,18 +635,25 @@ def snapshot():
         foreground = procs.get(procs[shell].tpgid)
         if shell in agent_in_tab:
             pid = agent_in_tab[shell]
-            tabs.append(agent_tab(agents[pid]))
             placed.add(pid)
+            if agents[pid]["session_id"]:
+                tabs.append(agent_tab(agents[pid]))
+            else:
+                empty += 1  # an agent nothing was said to
         elif foreground and foreground.argv and Path(foreground.argv[0]).name == "zellij":
             clients = zellij_clients() if clients is None else clients
             name = clients.get(procs[shell].tpgid)
             if name in layouts and not any(t.get("session") == name for t in tabs):
                 tabs.append({"kind": "zellij", "session": name})
+        elif procs[shell].tpgid == shell:
+            empty += 1  # a shell at its prompt
         else:
             tabs.append({"kind": "shell", "cwd": proc_cwd(shell) or str(HOME)})
     # Detached zellij sessions and agents running anywhere else (VS Code terminal, ...) go last.
     tabs += [{"kind": "zellij", "session": n} for n in layouts if not any(t.get("session") == n for t in tabs)]
-    tabs += [agent_tab(agents[pid]) for pid in agents if pid not in placed]
+    elsewhere = [agents[pid] for pid in agents if pid not in placed]
+    tabs += [agent_tab(entry) for entry in elsewhere if entry["session_id"]]
+    empty += sum(not entry["session_id"] for entry in elsewhere)
 
     return {
         "version": 2,
@@ -512,6 +663,7 @@ def snapshot():
         "emulator": max(set(used), key=used.count) if used else None,  # the one with the most tabs
         "tabs": tabs,
         "zellij": layouts,
+        "empty": empty,
     }
 
 
@@ -554,11 +706,15 @@ def process_alive(pid_start):
     return stat[stat.rindex(")") + 2:].split()[19] == start
 
 
-def set_aside(snap, pending=True):
-    """Add a snapshot to the history; `pending` until a restore, which then picks it by default."""
-    write_json(HISTORY / f"{snap['saved_at']}.json", {**snap, "pending": pending})
-    for old in sorted(HISTORY.glob("*.json"))[:-KEEP]:
-        old.unlink()
+def set_aside(snap, **marks):
+    """Add a snapshot to the history. pending=True: the terminals went down and it wasn't restored
+    yet, so a restore picks it by default. hourly=True: a copy of the live one."""
+    write_json(HISTORY / f"{snap['saved_at']}.json", {**snap, **marks})
+    past = history()
+    hourly = [path for path, old in past if old.get("hourly")]
+    downs = [path for path, old in past if not old.get("hourly")]
+    for path in hourly[KEEP_HOURLY:] + downs[KEEP:]:
+        path.unlink()
 
 
 def history():
@@ -572,7 +728,7 @@ def rotate():
     the history, so new saves can't overwrite it."""
     for name, pending in (("previous.json", True), ("previous.restored.json", False)):
         if old := read_json(STATE / name):  # from before there was a history
-            set_aside(old, pending)
+            set_aside(old, pending=pending)
         (STATE / name).unlink(missing_ok=True)
     snap = read_json(CURRENT)
     if not snap:
@@ -583,47 +739,57 @@ def rotate():
     # Nothing but shells in the home folder is a terminal opened and closed again: not worth
     # a place in the history, and it mustn't become what restore picks.
     if not all(tab["kind"] == "shell" and tab["cwd"] == str(HOME) for tab in snap["tabs"]):
-        set_aside(snap)
+        set_aside(snap, pending=True)
     CURRENT.unlink()
 
 
 # ---------------------------------------------------------------- reopening
 
-def resume_command(agent, session_id):
-    """Shell command that brings an agent back on its conversation, then leaves a shell behind
-    like before. A conversation that has since been deleted gets a fresh start."""
-    quoted = shlex.quote(session_id)
-    if agent == "claude" and session_id and any(CLAUDE_PROJECTS.glob(f"*/{session_id}.jsonl")):
-        command = f"claude --resume {quoted}"
-    elif agent == "codex" and session_id and any(CODEX_SESSIONS.glob(f"*/*/*/rollout-*-{session_id}.jsonl")):
-        command = f"codex resume {quoted}"
-    elif agent == "opencode" and session_id and query(OPENCODE_DB, "SELECT 1 FROM session WHERE id = ?", (session_id,)):
-        command = f"opencode --session {quoted}"
-    elif agent == "agy" and session_id and any(ANTIGRAVITY.glob(f"*/conversations/{session_id}.*")):
-        command = f"agy --conversation {quoted}"
-    else:
-        command = agent
-    return f"{command}; exec {shlex.quote(SHELL)}"
+def resume_command(agent, session_id, busy=False):
+    """(shell command, whether it tells the agent to continue) to bring an agent back on its
+    conversation, then leave a shell behind like before. An agent that was at work when the
+    snapshot was taken (`busy`), on a conversation that still stops in the middle of its turn,
+    is told to continue. No command for a conversation that is gone, or in which nothing was said."""
+    state, _written = conversation(agent, session_id)
+    if not state:
+        return None, False
+    reopen, first_prompt = RESUME[agent]
+    proceed = bool(busy) and state == "unfinished"
+    command = reopen.format(shlex.quote(session_id)) + (first_prompt.format(shlex.quote(PROMPT)) if proceed else "")
+    return f"{command}; exec {shlex.quote(SHELL)}", proceed
 
 
-def render_layout(layout, skip):
-    """Fill the placeholders of a saved layout; conversations in `skip` are already open elsewhere."""
+def render_layout(saved, opened):
+    """Fill the placeholders of a saved zellij session's layout. Returns it with what its panes
+    resume, as [text]. A conversation in `opened` is open elsewhere already: like one that is
+    gone, it leaves a shell in its pane."""
+    agents = {(entry["agent"], entry["session_id"]): entry for entry in zellij_agents(saved)}
+    resumed = []
+
     def fill(match):
         indent, agent, session_id = match.groups()
-        agent, session_id = agent or "claude", "" if session_id == "-" else session_id
-        if session_id and (agent, session_id) in skip:
-            return ""  # just a shell in that pane
-        skip.add((agent, session_id))
-        return f'{indent}args "-ic" {json.dumps(resume_command(agent, session_id))}'
-    return PLACEHOLDER.sub(fill, layout)
+        key = (agent or "claude", "" if session_id == "-" else session_id)
+        entry = agents.get(key, {})
+        command, proceeds = (None, False) if key in opened else resume_command(*key, entry.get("busy"))
+        if not command:
+            return ""
+        opened.add(key)
+        resumed.append(f"{key[0]}: {entry.get('name') or key[1][:8]}" + (" (continues)" if proceeds else ""))
+        return f'{indent}args "-ic" {json.dumps(command)}'
+    return PLACEHOLDER.sub(fill, saved["layout"]), resumed
 
 
 def label(entry):
     return f"{entry['agent']:<10}{entry.get('name') or entry.get('session_id') or '(new)'}"
 
 
+def tilde(path):
+    return path.replace(str(HOME), "~", 1)
+
+
 def plan_restore(snap, terminals_gone):
-    """[(label, cwd, shell command or None)] for every tab to open, plus zellij layouts to write."""
+    """[(what to print, cwd, shell command or None)] for every tab to open, plus zellij layouts
+    to write. What would come back holding nothing is left closed."""
     procs = processes()
     opened = {(a["agent"], a["session_id"]) for a in agent_sessions(procs).values() if a["session_id"]}
     sessions = zellij_sessions()
@@ -631,28 +797,31 @@ def plan_restore(snap, terminals_gone):
     for tab in snap["tabs"]:
         kind = tab["kind"]
         if kind == "shell" and terminals_gone:
-            tabs.append(("shell", tab["cwd"], None))
+            tabs.append((f"{'shell':<10}{tilde(tab['cwd'])}", tab["cwd"], None))
         elif kind in AGENTS:
-            entry = {"agent": kind, **tab}
             key = (kind, tab.get("session_id") or "")
-            # One with no conversation can't be told apart from a running one; reopen it only
-            # once everything went down.
-            if (key[1] or terminals_gone) and key not in opened:
-                if key[1]:
-                    opened.add(key)
-                tabs.append((label(entry), tab["cwd"], resume_command(*key)))
+            command, proceeds = (None, False) if key in opened else resume_command(*key, tab.get("busy"))
+            if command:
+                opened.add(key)
+                line = f"{label({'agent': kind, **tab})}  {tilde(tab['cwd'])}" + ("  (continues)" if proceeds else "")
+                tabs.append((line, tab["cwd"], command))
         elif kind == "zellij" and sessions.get(tab["session"]):
-            # Still running (it outlived the terminals): attach a tab again unless one is attached.
-            clients = zellij("action", "list-clients", session=tab["session"]).stdout.splitlines()[1:]
-            if terminals_gone and not any(line.strip() for line in clients):
-                command = f"zellij attach {shlex.quote(tab['session'])}; exec {shlex.quote(SHELL)}"
-                tabs.append((f"{'zellij':<10}{tab['session']}  (attach)", str(HOME), command))
+            # Still running (it outlived the terminals): attach a tab again, unless one is
+            # attached or nothing runs in it anymore.
+            name = tab["session"]
+            attached = any(line.strip() for line in zellij("action", "list-clients", session=name).stdout.splitlines()[1:])
+            dumped = zellij("action", "dump-layout", session=name)
+            if terminals_gone and not attached and (dumped.returncode or occupied(dumped.stdout)):
+                command = f"zellij attach {shlex.quote(name)}; exec {shlex.quote(SHELL)}"
+                tabs.append((f"{'zellij':<10}{name}  (attach)", str(HOME), command))
         elif kind == "zellij":
             name, saved = tab["session"], snap["zellij"][tab["session"]]
-            layouts[name] = render_layout(saved["layout"], opened)
-            names = ", ".join(a["agent"] + " " + (a["name"] or a["session_id"][:8] or "(new)") for a in zellij_agents(saved))
+            layout, resumed = render_layout(saved, opened)
+            if not resumed and occupied(saved["layout"]) == len(PLACEHOLDER.findall(saved["layout"])):
+                continue  # no agent to resume and no other command in it: shells at their prompt
+            layouts[name] = layout
             command = f"zellij --session {shlex.quote(name)} --new-session-with-layout {shlex.quote(str(LAYOUTS / f'{name}.kdl'))}; exec {shlex.quote(SHELL)}"
-            tabs.append((f"{'zellij':<10}{name}" + (f"  ({names})" if names else ""), str(HOME), command))
+            tabs.append((f"{'zellij':<10}{name}" + (f"  ({', '.join(resumed)})" if resumed else ""), str(HOME), command))
     return tabs, layouts, sessions
 
 
@@ -692,25 +861,48 @@ def open_tabs(name, tabs):
 # ---------------------------------------------------------------- commands
 
 def describe(tab, snap):
-    where = lambda path: path.replace(str(HOME), "~", 1)
     if tab["kind"] == "shell":
-        return f"{'shell':<10}{where(tab['cwd'])}"
+        return f"{'shell':<10}{tilde(tab['cwd'])}"
     if tab["kind"] in AGENTS:
-        return f"{label({'agent': tab['kind'], **tab})}  {where(tab['cwd'])}"
-    names = ", ".join(f"{a['agent']}: {a['name'] or a['session_id'][:8] or '(new)'}" for a in zellij_agents(snap["zellij"][tab["session"]]))
+        return f"{label({'agent': tab['kind'], **tab})}  {tilde(tab['cwd'])}" + ("  (working)" if tab.get("busy") else "")
+    names = ", ".join(f"{a['agent']}: {a['name'] or a['session_id'][:8] or '(new)'}" + (" (working)" if a.get("busy") else "")
+                      for a in zellij_agents(snap["zellij"][tab["session"]]))
     return f"{'zellij':<10}{tab['session']}" + (f"  ({names})" if names else "")
+
+
+def list_tabs(snap):
+    for tab in snap["tabs"]:
+        print(f"  {describe(tab, snap)}")
+    if snap.get("empty"):
+        print(f"  ({snap['empty']} more open with nothing in them: left out)")
+
+
+def seconds_between(earlier, later):
+    try:
+        return (datetime.fromisoformat(later["saved_at"]) - datetime.fromisoformat(earlier["saved_at"])).total_seconds()
+    except (KeyError, TypeError, ValueError):
+        return 0
 
 
 def cmd_save(auto=False):
     rotate()
+    before = read_json(CURRENT) or {}
     snap = snapshot()
-    if auto and not snap["tabs"]:
+    if auto and not snap["tabs"] and not snap["empty"]:
         return  # nothing open (logging out, shutting down): keep the last real snapshot
+    # After every hour with something open, the history gets a copy. Only the time between saves
+    # that follow each other counts: not a night the machine spent suspended.
+    since = int(seconds_between(before, snap)) if before.get("tabs") and snap["tabs"] else 0
+    snap["open_for"] = before.get("open_for", 0) + (since if 0 < since <= 300 else 0)
+    if snap["open_for"] >= HOUR:
+        snap["open_for"] = 0
+        newest = next((old for _path, old in history()), {})
+        if (newest.get("tabs"), newest.get("zellij")) != (snap["tabs"], snap["zellij"]):  # else it is there already
+            set_aside(snap, hourly=True)
     write_json(CURRENT, snap)
     if not auto:
         print(f"Saved {len(snap['tabs'])} tabs to {CURRENT}")
-        for tab in snap["tabs"]:
-            print(f"  {describe(tab, snap)}")
+        list_tabs(snap)
 
 
 def when(snap):
@@ -723,17 +915,16 @@ def cmd_show(pick=None):
     if pick is not None:
         snap = chosen(past, pick)[1]
         print(f"Snapshot {pick}, {when(snap)}")
-        for tab in snap["tabs"]:
-            print(f"  {describe(tab, snap)}")
+        list_tabs(snap)
         return
     live = read_json(CURRENT)
     if live:
         print(f"Live snapshot {when(live)}")
-        for tab in live["tabs"]:
-            print(f"  {describe(tab, live)}")
+        list_tabs(live)
         print()
     if past:
-        print("History, from before the terminals went down ('resurrect show N', 'resurrect restore N'):")
+        print("History, from when the terminals went down and from every hour of work"
+              " ('resurrect show N', 'resurrect restore N'):")
         for n, (_path, snap) in enumerate(past, 1):
             print(history_line(n, snap))
         print()
@@ -747,7 +938,7 @@ def history_line(n, snap):
     agents = sum(t["kind"] in AGENTS for t in snap["tabs"]) + sum(len(zellij_agents(z)) for z in snap["zellij"].values())
     plural = lambda count, word: f"{count:>2} {word}{'' if count == 1 else 's'}"
     return (f"  {n:>2}  {when(snap)}  {plural(len(snap['tabs']), 'tab')}, {plural(agents, 'agent').strip()}"
-            + ("  (not restored yet)" if snap.get("pending") else ""))
+            + ("  (hourly)" if snap.get("hourly") else "") + ("  (not restored yet)" if snap.get("pending") else ""))
 
 
 def chosen(past, pick):
@@ -780,10 +971,10 @@ def cmd_restore(pick=None, dry_run=False):
     if tabs:
         terminal = pick_terminal(snap)
         print(f"{'Would reopen' if dry_run else 'Reopening'} {len(tabs)} tabs from the {when(snap)} snapshot in {terminal}:")
-        for name, cwd, _ in tabs:
-            print(f"  {name}" if name.startswith("zellij") else f"  {name}  {cwd.replace(str(HOME), '~', 1)}")
+        for line, _cwd, _command in tabs:
+            print(f"  {line}")
     else:
-        print(f"Everything from the {when(snap)} snapshot is already open.")
+        print(f"Nothing from the {when(snap)} snapshot needs reopening.")
     if dry_run:
         return
     if tabs:
