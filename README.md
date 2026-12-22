@@ -18,6 +18,9 @@ it had open:
 | OpenCode        | `opencode --session <id>`  |
 | Antigravity CLI | `agy --conversation <id>`  |
 
+An agent that was cut off in the middle of its work is told to `continue`, so it picks up
+where it stopped instead of waiting for you.
+
 One Python file, no dependencies.
 
 ## Install
@@ -50,6 +53,7 @@ Every minute it records:
 
 - each terminal tab or window: its folder, and whether it runs an agent or a zellij client
 - each zellij session's layout (`zellij action dump-layout`), with each agent pane tied to its conversation
+- whether each agent is in the middle of its turn
 - which conversation each agent has open:
   - Claude Code: `~/.claude/sessions/<pid>.json`
   - Codex: the rollout file it has open, or `codex resume <id>` on its command line, or else the
@@ -61,14 +65,27 @@ Every minute it records:
 
 Once those terminals are gone (dead battery, reboot, logout), that snapshot moves into the
 history, so the terminals you open afterwards can't overwrite it. `restore` reopens every saved
-tab, rebuilds the zellij sessions from their layouts and resumes each agent wherever it was. An
-agent that hadn't started a conversation comes back fresh.
+tab, rebuilds the zellij sessions from their layouts and resumes each agent wherever it was.
 Anything still running is left alone, so running it twice is safe.
 
-The history keeps the last 20 snapshots, one for each time the terminals went down; `show`
-numbers them, newest first. `restore` takes the one not restored yet and asks which if there
-are several; `restore N` reopens any of them. A terminal that only ever held empty shells in
-your home folder leaves nothing behind.
+**Interrupted work goes on.** An agent that was in the middle of its turn when the snapshot was
+taken, and whose conversation still stops there, is resumed with the prompt `continue`
+(`claude --resume <id> continue`, and the same for the others). One that had finished, or
+that you had stopped yourself, comes back as it was. `restore --dry-run` marks the ones that
+will go on with `(continues)`, and `show` marks the ones at work now with `(working)`.
+
+**What holds nothing is left out.** A shell sitting at its prompt, an agent you haven't said
+anything to yet, and a zellij session with only those in it aren't saved; `show` and `save`
+say how many were left out. Agents without a conversation and zellij sessions with nothing
+running in them aren't reopened from older snapshots either. A tab that runs something else (a
+dev server, an editor) is saved, and comes back as a shell in its folder.
+
+The history keeps the last 20 snapshots from the terminals going down. It also gets a copy of
+the live snapshot after every hour with something open (the last 10 are kept, marked
+`(hourly)`), so there is one from the last hour of work to go back to, for instance after
+closing tabs by mistake. `show` numbers them all, newest first. `restore` takes the one from
+the terminals going down that isn't restored yet, and asks which if there are several;
+`restore N` reopens any of them.
 
 State lives in `~/.local/state/resurrect/`.
 
@@ -100,7 +117,11 @@ optional.
 - Codex (with its background server) and OpenCode don't say which conversation a terminal shows,
   so it's inferred from what was written in that folder since it started. Two of them open in
   the same folder can swap conversations, and one that resumed a conversation and hasn't
-  written to it since comes back fresh.
+  written to it since isn't saved: it looks like an agent nothing was said to.
+- Claude Code says itself whether it is in the middle of its turn. For Codex, OpenCode and
+  Antigravity that is read from their records, and only counts when they wrote to them in the
+  last five minutes: one of them that sat on a long silent command isn't told to continue.
+  Neither is any agent whose turn began after the last snapshot, so in the last minute.
 - Antigravity means its terminal agent, `agy`: windows of the Antigravity IDE aren't reopened.
 - The session files of all four agents are internals and may change between versions.
 
