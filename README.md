@@ -17,6 +17,7 @@ it had open:
 | Codex           | `codex resume <id>`        |
 | OpenCode        | `opencode --session <id>`  |
 | Antigravity CLI | `agy --conversation <id>`  |
+| omp (oh-my-pi)  | `omp --resume <id>`        |
 
 An agent that was cut off in the middle of its work is told to `continue`, so it picks up
 where it stopped instead of waiting for you.
@@ -62,6 +63,8 @@ Every minute it records:
     `~/.local/share/opencode/opencode.db` updated in its folder since it started
   - Antigravity CLI: the lock file it holds, `~/.gemini/antigravity-cli/presence/<id>.lock`, or
     else `--conversation <id>` on its command line
+  - omp: the session file it has open in `~/.omp/agent/sessions`, or else the session it noted
+    for its terminal in `~/.omp/agent/terminal-sessions`, or `--resume <id>` on its command line
 
 Once those terminals are gone (dead battery, reboot, logout), that snapshot moves into the
 history, so the terminals you open afterwards can't overwrite it. `restore` reopens every saved
@@ -70,8 +73,9 @@ Anything still running is left alone, so running it twice is safe.
 
 **Interrupted work goes on.** An agent that was in the middle of its turn when the snapshot was
 taken, and whose conversation still stops there, is resumed with the prompt `continue`
-(`claude --resume <id> continue`, and the same for the others). One that had finished, or
-that you had stopped yourself, comes back as it was. `restore --dry-run` marks the ones that
+(`claude --resume <id> continue`, and the same for the others; omp has its own way,
+`omp --restore <id>`, which also brings back the subagents it was running). One that had
+finished, or that you had stopped yourself, comes back as it was. `restore --dry-run` marks the ones that
 will go on with `(continues)`, and `show` marks the ones at work now with `(working)`.
 
 **What holds nothing is left out.** A shell sitting at its prompt, an agent you haven't said
@@ -103,8 +107,8 @@ uses the terminal you run it from, and else any of these that it finds.
 ## Requirements
 
 Linux with systemd, Python 3.8+, one of the terminals above and `ss` (iproute2). Tested with
-zellij 0.44, Claude Code 2.1, Codex 0.163, OpenCode 1.18 and Antigravity CLI 1.5; all are
-optional.
+zellij 0.44, Claude Code 2.1, Codex 0.163, OpenCode 1.18, Antigravity CLI 1.5 and omp 19.8; all
+are optional.
 
 ## Limits
 
@@ -118,12 +122,14 @@ optional.
   so it's inferred from what was written in that folder since it started. Two of them open in
   the same folder can swap conversations, and one that resumed a conversation and hasn't
   written to it since isn't saved: it looks like an agent nothing was said to.
-- Claude Code says itself whether it is in the middle of its turn. For Codex, OpenCode and
-  Antigravity that is read from their records, and only counts when they wrote to them in the
-  last five minutes: one of them that sat on a long silent command isn't told to continue.
-  Neither is any agent whose turn began after the last snapshot, so in the last minute.
+- Claude Code says itself whether it is in the middle of its turn. For Codex, OpenCode,
+  Antigravity and omp that is read from their records, and only counts when they wrote to them
+  in the last five minutes: one of them that sat on a long silent command isn't told to
+  continue. Neither is any agent whose turn began after the last snapshot, so in the last minute.
 - Antigravity means its terminal agent, `agy`: windows of the Antigravity IDE aren't reopened.
-- The session files of all four agents are internals and may change between versions.
+- omp sessions kept elsewhere than `~/.omp/agent/sessions` (a profile, `--session-dir`) aren't
+  saved.
+- The session files of all five agents are internals and may change between versions.
 
 ## License
 
