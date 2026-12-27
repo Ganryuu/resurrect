@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Save and reopen your terminals: their tabs and windows, zellij sessions (with their layout)
-and the coding agents running in them (Claude Code, Codex, OpenCode, Antigravity), each resumed
-on the conversation it had open.
+and the coding agents running in them (Claude Code, Codex, OpenCode, Antigravity, omp), each
+resumed on the conversation it had open.
 
 Usage:
   resurrect restore [N] [--dry-run]   reopen what a snapshot holds and isn't running now
@@ -53,13 +53,16 @@ CODEX_NAMES = CODEX_HOME / "session_index.jsonl"  # thread names
 OPENCODE_DB = DATA / "opencode/opencode.db"
 ANTIGRAVITY = HOME / ".gemini"  # antigravity-cli/ is agy's, antigravity/ the IDE's: agy opens its conversations too
 AGY_NAMES = ANTIGRAVITY / "antigravity-cli/conversation_summaries.db"  # conversation titles
+OMP_HOME = Path(os.environ.get("PI_CODING_AGENT_DIR") or HOME / ".omp/agent")
+OMP_SESSIONS = OMP_HOME / "sessions"  # <folder>/<time>_<session id>.jsonl, written once something is said
+OMP_TERMINALS = OMP_HOME / "terminal-sessions"  # pts-<n>: omp's note of the session that terminal shows
 UNITS = HOME / ".config/systemd/user"
 UNIT = "resurrect-save"
 SHELL = pwd.getpwuid(os.getuid()).pw_shell or "/bin/bash"
 MARK = "__resurrect__"  # placeholder line in a saved layout: "<MARK> <agent> <session id or ->"
 OLD_MARK = "__resurrect_claude__"  # the same, in snapshots from before Codex and OpenCode
 
-AGENTS = ("claude", "codex", "opencode", "agy")  # agy is the Antigravity CLI
+AGENTS = ("claude", "codex", "opencode", "agy", "omp")  # agy is the Antigravity CLI, omp is oh-my-pi
 WRAPPERS = {"node", "bun", "deno"}  # what an agent installed from npm runs under
 BATCH = {  # subcommands and options that aren't the interactive TUI
     "codex": {"exec", "e", "app-server", "mcp", "mcp-server", "login", "logout", "apply", "a",
@@ -70,13 +73,22 @@ BATCH = {  # subcommands and options that aren't the interactive TUI
     "agy": {"-p", "--print", "--prompt", "acp", "agent", "agents", "agentapi", "changelog",
             "conversations", "help", "install", "login", "logout", "mcp", "mic-serve", "models",
             "plugin", "plugins", "remote-control", "update", "usage"},
+    "omp": {"-p", "--print", "--mode", "--export", "--alias", "--no-session", "acp", "agents", "anonymize",
+            "auth", "auth-broker", "auth-gateway", "bash", "bench", "browser-relay", "cleanse", "clip",
+            "collab", "commit", "completions", "compress", "config", "debug", "dry-balance", "find",
+            "gallery", "gc", "git", "grep", "grievances", "help", "if-bench", "images", "install", "join",
+            "login", "models", "mv", "play", "plugin", "predict", "ps", "read", "render", "render-system",
+            "say", "search", "secrets", "session", "setup", "sh", "share", "shell", "size-bench", "skill",
+            "spot", "ssh", "stats", "stream", "tiny-models", "token", "toks", "ttsr", "update", "usage",
+            "wm-bench", "worktree", "zsh"},
 }
 CODEX_TERMINAL = {"codex-tui", "codex_cli_rs"}  # originators of threads started in a terminal
-RESUME = {  # how each agent reopens a conversation, and how it takes a first prompt with it
-    "claude": ("claude --resume {}", " {}"),
-    "codex": ("codex resume {}", " {}"),
-    "opencode": ("opencode --session {}", " --prompt={}"),
-    "agy": ("agy --conversation {}", " --prompt-interactive {}"),
+RESUME = {  # how each agent reopens a conversation: as it was, and to go on with the turn it was cut off in
+    "claude": ("claude --resume {id}", "claude --resume {id} {prompt}"),
+    "codex": ("codex resume {id}", "codex resume {id} {prompt}"),
+    "opencode": ("opencode --session {id}", "opencode --session {id} --prompt={prompt}"),
+    "agy": ("agy --conversation {id}", "agy --conversation {id} --prompt-interactive {prompt}"),
+    "omp": ("omp --resume {id}", "omp --restore {id}"),  # --restore: it goes on with the turn by itself
 }
 PROMPT = "continue"  # what an agent cut off in the middle of its turn is resumed with
 RECENT = 300  # seconds since an agent other than Claude Code wrote to its turn: still at work
@@ -118,6 +130,7 @@ PLACEHOLDER = re.compile(rf"^(\s*)(?:{MARK} (\S+)|{OLD_MARK}) (\S+)$", re.M)
 UUID = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
 ROLLOUT = re.compile(rf"/rollout-[^/]*-({UUID.pattern})\.jsonl$")
 PRESENCE = re.compile(rf"/presence/({UUID.pattern})\.lock$")
+OMP_SESSION = re.compile(rf"/sessions/[^/]+/[^/]+_({UUID.pattern})\.jsonl$")
 
 
 # ---------------------------------------------------------------- reading the live state
@@ -371,6 +384,36 @@ def agy_sessions(procs):
     return found
 
 
+def omp_title(session_id):
+    """The title omp keeps in the first line of a session's file, without the icon before it."""
+    try:
+        with next(OMP_SESSIONS.glob(f"*/*_{session_id}.jsonl")).open() as log:
+            return re.sub(r"^\W+", "", json.loads(log.readline()).get("title") or "")
+    except (StopIteration, OSError, ValueError, AttributeError, TypeError):
+        return ""
+
+
+def omp_sessions(procs):
+    """{pid: conversation} for the omp TUIs running now.
+
+    One that something was said to has its session file open. Failing that, the note omp keeps
+    of the session each terminal shows names it ("fresh" in it: nothing was said yet), or else
+    --resume <id> on its command line."""
+    found = {}
+    for pid, args, cwd, _start in agent_processes(procs, "omp"):
+        try:
+            terminal = os.readlink(f"/proc/{pid}/fd/0").replace("/dev/", "", 1).replace("/", "-")
+            note = (OMP_TERMINALS / terminal).read_text().splitlines()
+        except OSError:
+            note = []
+        noted = note[1:2] if "fresh" not in note[2:] else []
+        resumed = option(args, "--resume", "-r", "--restore", "--session-id") or ""
+        session_id = next((m[1] for f in [*open_files([pid]), *noted, resumed] if (m := OMP_SESSION.search(f))),
+                          resumed if UUID.fullmatch(resumed) else "")
+        found[pid] = {"agent": "omp", "session_id": session_id, "name": omp_title(session_id), "cwd": cwd}
+    return found
+
+
 def last_turn(path, tell):
     """Where a JSON-lines conversation log stands: what `tell` makes of its newest entry that
     says so, "done" or "unfinished". When none does: "done" if `tell` found that something was
@@ -430,6 +473,23 @@ def codex_turn(entry):
     return "said" if entry.get("type") in ("response_item", "message", "function_call", "reasoning") else None
 
 
+def omp_turn(entry):
+    """What an entry of an omp session file tells about the turn it is in, if anything."""
+    kind, message = entry.get("type"), entry.get("message")
+    if kind == "custom" and entry.get("customType") == "session_exit":
+        data = entry.get("data") if isinstance(entry.get("data"), dict) else {}
+        return "done" if data.get("kind") == "normal" and not data.get("pendingToolCalls") else None  # omp was quit
+    if kind == "reset_boundary":
+        return "done"  # what is before it is left behind
+    if kind != "message" or not isinstance(message, dict):
+        return None
+    if message.get("role") == "user":
+        return "unfinished"  # a prompt the agent hasn't answered
+    if message.get("role") == "assistant":  # toolUse: tools to run, or their results to answer
+        return "unfinished" if message.get("stopReason") == "toolUse" else "done"
+    return "said"  # a tool's result and the like: the assistant message before it tells
+
+
 def conversation(agent, session_id):
     """(state, written) of a conversation. state: None when nothing was said in it or it is gone,
     "unfinished" when it stops in the middle of the agent's turn, else "done". written: when it
@@ -455,9 +515,13 @@ def conversation(agent, session_id):
             return "unfinished" if rows and rows[0][1] == AGY_RUNNING else "done", path.stat().st_mtime
         if agent == "claude":
             logs, tell = CLAUDE_PROJECTS.glob(f"*/{session_id}.jsonl"), claude_turn
+        elif agent == "omp":
+            logs, tell = OMP_SESSIONS.glob(f"*/*_{session_id}.jsonl"), omp_turn
         else:
             logs, tell = CODEX_SESSIONS.glob(f"*/*/*/rollout-*-{session_id}.jsonl"), codex_turn
         written, path = max(((log.stat().st_mtime, log) for log in logs), default=(0, None))  # the newest, if several
+        if path and agent == "omp":  # its subagents write next to it while it waits for them
+            written = max([written, *(log.stat().st_mtime for log in path.with_suffix("").glob("*.jsonl"))])
         return (last_turn(path, tell), written) if path else (None, 0)
     except (OSError, ValueError, AttributeError):
         return None, 0
@@ -467,7 +531,8 @@ def agent_sessions(procs):
     """{pid: {agent, session_id, name, cwd}} for every coding agent running in a terminal now,
     with busy=True for one in the middle of its turn. session_id is "" for an agent nothing
     was said to yet."""
-    found = {**claude_sessions(procs), **codex_sessions(procs), **opencode_sessions(procs), **agy_sessions(procs)}
+    found = {**claude_sessions(procs), **codex_sessions(procs), **opencode_sessions(procs), **agy_sessions(procs),
+             **omp_sessions(procs)}
     for entry in found.values():
         state, written = conversation(entry["agent"], entry["session_id"])
         if not state:
@@ -753,9 +818,9 @@ def resume_command(agent, session_id, busy=False):
     state, _written = conversation(agent, session_id)
     if not state:
         return None, False
-    reopen, first_prompt = RESUME[agent]
+    reopen, go_on = RESUME[agent]
     proceed = bool(busy) and state == "unfinished"
-    command = reopen.format(shlex.quote(session_id)) + (first_prompt.format(shlex.quote(PROMPT)) if proceed else "")
+    command = (go_on if proceed else reopen).format(id=shlex.quote(session_id), prompt=shlex.quote(PROMPT))
     return f"{command}; exec {shlex.quote(SHELL)}", proceed
 
 
